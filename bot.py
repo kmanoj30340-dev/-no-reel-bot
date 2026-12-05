@@ -2,12 +2,14 @@ import os
 import random
 import subprocess
 import time
-from instagrapi import Client
+import requests
 
-SESSION_FILE = "session.json"
+IG_USER_ID = os.environ["IG_USER_ID"].strip()
+ACCESS_TOKEN = os.environ["IG_ACCESS_TOKEN"].strip()
+GRAPH_URL = "https://graph.facebook.com/v25.0"
 
 
-def create_no_reel():
+def create_no_reel(output_path="no_reel.mp4"):
     duration = round(random.uniform(4.5, 6.5), 2)
     dx = random.randint(-3, 3)
     dy = random.randint(-3, 3)
@@ -27,37 +29,85 @@ def create_no_reel():
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart",
-        "-shortest", "no_reel.mp4"
+        "-shortest", output_path
     ], check=True)
-
-    subprocess.run([
-        "ffmpeg", "-y", "-i", "no_reel.mp4",
-        "-vframes", "1", "thumb.jpg"
-    ], check=True)
+    return output_path
 
 
 def main():
-    create_no_reel()
-
-    cl = Client()
-    username = os.environ["IG_USERNAME"]
-    password = os.environ["IG_PASSWORD"]
-
-    if os.path.exists(SESSION_FILE):
-        print("Saved session mila, load kar raha hoon...")
-        cl.load_settings(SESSION_FILE)
-
-    cl.login(username, password)
-    cl.dump_settings(SESSION_FILE)
-
+    video_path = create_no_reel()
     caption = "No caption\n\n#nohashtag" if random.random() < 0.25 else "No caption"
 
-    media = cl.clip_upload("no_reel.mp4", caption=caption, thumbnail="thumb.jpg")
-    print("Reel Uploaded! ID:", media.id)
+    # 1. Init resumable upload container
+    init_res = requests.post(
+        f"{GRAPH_URL}/{IG_USER_ID}/media",
+        data={
+            "media_type": "REELS",
+            "upload_type": "resumable",
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": ACCESS_TOKEN,
+        },
+        timeout=30,
+    ).json()
+    print("Init:", init_res)
+    if "id" not in init_res or "uri" not in init_res:
+        raise RuntimeError(f"Container init failed: {init_res}")
 
-    time.sleep(5)
-    cl.media_comment(media.id, "No comment")
-    print("Auto-commented: No comment")
+    container_id = init_res["id"]
+    upload_uri = init_res["uri"]
+
+    # 2. Upload MP4 bytes directly to Meta
+    file_size = os.path.getsize(video_path)
+    with open(video_path, "rb") as f:
+        up_res = requests.post(
+            upload_uri,
+            headers={
+                "Authorization": f"OAuth {ACCESS_TOKEN}",
+                "offset": "0",
+                "file_size": str(file_size),
+            },
+            data=f,
+            timeout=120,
+        )
+    print("Upload:", up_res.status_code, up_res.text)
+    up_res.raise_for_status()
+
+    # 3. Wait for processing
+    for _ in range(30):
+        st = requests.get(
+            f"{GRAPH_URL}/{container_id}",
+            params={"fields": "status_code", "access_token": ACCESS_TOKEN},
+            timeout=20,
+        ).json()
+        code = st.get("status_code")
+        print("Status:", code)
+        if code == "FINISHED":
+            break
+        if code in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Processing failed: {st}")
+        time.sleep(5)
+    else:
+        raise TimeoutError("Processing timed out")
+
+    # 4. Publish Reel
+    pub = requests.post(
+        f"{GRAPH_URL}/{IG_USER_ID}/media_publish",
+        data={"creation_id": container_id, "access_token": ACCESS_TOKEN},
+        timeout=30,
+    ).json()
+    print("Published:", pub)
+    if "id" not in pub:
+        raise RuntimeError(f"Publish failed: {pub}")
+
+    # 5. Auto-comment "No comment"
+    time.sleep(4)
+    cmt = requests.post(
+        f"{GRAPH_URL}/{pub['id']}/comments",
+        data={"message": "No comment", "access_token": ACCESS_TOKEN},
+        timeout=20,
+    ).json()
+    print("Comment:", cmt)
 
 
 if __name__ == "__main__":
