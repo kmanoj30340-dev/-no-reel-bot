@@ -1,0 +1,30 @@
+name: No Reel Autopilot
+
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+
+jobs:
+  post-reel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Cache IG Session
+        uses: actions/cache@v4
+        with:
+          path: session.json
+          key: ig-session-v1
+      - name: Install FFmpeg and instagrapi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          pip install instagrapi Pillow
+      - name: Run Bot
+        env:
+          IG_USERNAME: ${{ secrets.IG_USERNAME }}
+          IG_PASSWORD: ${{ secrets.IG_PASSWORD }}
+        run: python3 bot.py
